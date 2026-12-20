@@ -35,4 +35,13 @@ public final class Dates {
         }
         return null;
     }
+    public static OffsetDateTime rfc1123Ist(String dateHeader) {
+        if (dateHeader == null) return null;
+        try {
+            return OffsetDateTime.parse(dateHeader.trim(), DateTimeFormatter.RFC_1123_DATE_TIME)
+                    .withOffsetSameInstant(IST);
+        } catch (DateTimeParseException ignored) {
+            return null;
+        }
+    }
 }

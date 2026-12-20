@@ -9,11 +9,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * ICICI Bank SMS.
- *
- * TODO(ops): this only reads the "Dear Customer, Acct XX.... is debited with"
- * shape. There is at least one other ICICI format in the corpus that falls
- * straight through and is lost. Finish this.
+ * ICICI Bank SMS (V1 and V2 formats).
  */
 public final class IciciSmsParser implements MessageParser {
 
@@ -24,6 +20,11 @@ public final class IciciSmsParser implements MessageParser {
                     + "on (?<when>\\d{2}/\\d{2}/\\d{4} \\d{2}:\\d{2})\\. "
                     + "Info: (?<merchant>[^.]+)\\.");
 
+    private static final Pattern V2 = Pattern.compile(
+            "ICICI Bank Acct XX(?<acct>\\d{4}) (?<dir>Dr|Cr) .*? "
+                    + "on (?<when>\\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}); "
+                    + "(?<merchant>.+?) ref no \\S+");
+
     @Override
     public boolean supports(RawMessage m) {
         return "sms".equals(m.channel()) && SENDER.equals(m.sender());
@@ -31,16 +32,29 @@ public final class IciciSmsParser implements MessageParser {
 
     @Override
     public Optional<ParsedTxn> parse(RawMessage m) {
-        Matcher v1 = V1.matcher(m.body());
-        if (!v1.find()) return Optional.empty();
+        String body = m.body();
 
+        Matcher v1 = V1.matcher(body);
+        if (v1.find()) {
+            Direction d = "debited".equals(v1.group("dir")) ? Direction.DEBIT : Direction.CREDIT;
+            return build(m, v1.group("acct"), v1.group("when"), d, v1.group("merchant"));
+        }
+
+        Matcher v2 = V2.matcher(body);
+        if (v2.find()) {
+            Direction d = "Dr".equals(v2.group("dir")) ? Direction.DEBIT : Direction.CREDIT;
+            return build(m, v2.group("acct"), v2.group("when"), d, v2.group("merchant"));
+        }
+
+        return Optional.empty();
+    }
+
+    private Optional<ParsedTxn> build(RawMessage m, String acct, String when,
+                                      Direction dir, String merchant) {
         BigDecimal amount = Amounts.first(m.body());
-        OffsetDateTime at = Dates.ist(v1.group("when"));
+        OffsetDateTime at = Dates.ist(when);
         if (amount == null || at == null) return Optional.empty();
-
-        Direction d = "debited".equals(v1.group("dir")) ? Direction.DEBIT : Direction.CREDIT;
-        return Optional.of(new ParsedTxn(v1.group("acct"), at, d, amount,
-                v1.group("merchant").trim(), Amounts.statedBalance(m.body()),
-                m.messageId()));
+        return Optional.of(new ParsedTxn(acct, at, dir, amount, merchant.trim(),
+                Amounts.statedBalance(m.body()), m.messageId()));
     }
 }
