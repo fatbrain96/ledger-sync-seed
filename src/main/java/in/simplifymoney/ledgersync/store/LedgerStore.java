@@ -5,13 +5,18 @@ import java.util.List;
 
 /**
  * Where transactions live.
- *
- * Note what this interface does NOT promise: that saving the same transaction
- * twice results in one row.
  */
 public interface LedgerStore {
 
     void save(NormalizedTxn txn);
+
+    /**
+     * Insert a transaction, or merge its sourceMessageIds and update its
+     * category if the same transaction already exists.
+     */
+    default void upsert(NormalizedTxn txn) {
+        save(txn);
+    }
 
     List<NormalizedTxn> all();
 

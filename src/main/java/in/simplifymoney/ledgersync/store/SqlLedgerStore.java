@@ -16,6 +16,7 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.TreeSet;
 
 /**
  * The store this service has used since it was written: a single relational
@@ -92,6 +93,56 @@ public final class SqlLedgerStore implements LedgerStore, AutoCloseable {
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new IllegalStateException("could not save " + t, e);
+        }
+    }
+
+    @Override
+    public void upsert(NormalizedTxn t) {
+        try {
+            long existingId = -1;
+            String existingIds = null;
+
+            try (PreparedStatement find = conn.prepareStatement(
+                    "SELECT id, source_message_ids FROM ledger "
+                            + "WHERE account_last4 = ? AND occurred_at = ? "
+                            + "AND direction = ? AND amount = ? "
+                            + "ORDER BY id ASC LIMIT 1")) {
+                find.setString(1, t.accountLast4());
+                find.setString(2, t.occurredAt().toString());
+                find.setString(3, t.direction().name());
+                find.setBigDecimal(4, t.amount());
+                try (ResultSet rs = find.executeQuery()) {
+                    if (rs.next()) {
+                        existingId = rs.getLong(1);
+                        existingIds = rs.getString(2);
+                    }
+                }
+            }
+
+            if (existingId < 0) {
+                TreeSet<String> sortedIds = new TreeSet<>(t.sourceMessageIds());
+                save(new NormalizedTxn(t.accountLast4(), t.occurredAt(), t.direction(),
+                        t.amount(), t.category(), t.merchant(), new ArrayList<>(sortedIds)));
+                return;
+            }
+
+            TreeSet<String> merged = new TreeSet<>();
+            if (existingIds != null) {
+                for (String s : existingIds.split(",")) {
+                    if (!s.isBlank()) merged.add(s.trim());
+                }
+            }
+            merged.addAll(t.sourceMessageIds());
+
+            try (PreparedStatement upd = conn.prepareStatement(
+                    "UPDATE ledger SET category = ?, source_message_ids = ? WHERE id = ?")) {
+                upd.setString(1, t.category().name());
+                upd.setString(2, String.join(",", merged));
+                upd.setLong(3, existingId);
+                upd.executeUpdate();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("could not upsert " + t, e);
         }
     }
 

@@ -18,6 +18,7 @@ import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -43,11 +44,24 @@ public final class IngestService {
     }
 
     public Stats ingestFile(Path corpus) throws IOException {
-        List<RawMessage> messages = readCorpus(corpus);
+        return ingestMessages(readCorpus(corpus));
+    }
+
+    public Stats ingestMessages(List<RawMessage> messages) {
         int skipped = 0;
 
-        // 1. Group messages that describe the same real transaction.
+        // 1. Seed with existing transactions so overlapping batches and split transfers merge cleanly.
         Map<String, Candidate> byKey = new LinkedHashMap<>();
+        for (NormalizedTxn existing : store.all()) {
+            OffsetDateTime at = normalizeTime(existing.occurredAt());
+            String key = naturalKey(existing.accountLast4(), at, existing.direction(), existing.amount());
+            Candidate c = byKey.computeIfAbsent(key, k -> new Candidate(
+                    k, existing.accountLast4(), at, existing.direction(), existing.amount(), existing.merchant()));
+            c.messageIds.addAll(existing.sourceMessageIds());
+        }
+
+        // 2. Parse incoming messages and group duplicates by natural key.
+        Set<String> touchedKeys = new HashSet<>();
         for (RawMessage m : messages) {
             Optional<ParsedTxn> parsed = parsers.parse(m);
             if (parsed.isEmpty()) {
@@ -55,28 +69,36 @@ public final class IngestService {
                 continue;
             }
             ParsedTxn p = parsed.get();
-            OffsetDateTime at = p.occurredAt()
-                    .withOffsetSameInstant(Dates.IST)
-                    .truncatedTo(ChronoUnit.MINUTES);
-            String key = p.accountLast4() + "|" + at + "|" + p.direction() + "|" + p.amount().toPlainString();
+            OffsetDateTime at = normalizeTime(p.occurredAt());
+            String key = naturalKey(p.accountLast4(), at, p.direction(), p.amount());
 
             Candidate c = byKey.computeIfAbsent(key, k -> new Candidate(
-                    p.accountLast4(), at, p.direction(), p.amount(), p.merchant()));
+                    k, p.accountLast4(), at, p.direction(), p.amount(), p.merchant()));
+            if (c.merchant.isBlank() && p.merchant() != null && !p.merchant().isBlank()) {
+                c.merchant = p.merchant();
+            }
             c.messageIds.add(p.sourceMessageId());
+            touchedKeys.add(key);
         }
 
-        // 2. Sort chronologically so transfer matching and ledger output are deterministic.
+        // 3. Sort chronologically and pair cross-account self-transfers.
         List<Candidate> all = new ArrayList<>(byKey.values());
         all.sort(Comparator.comparing((Candidate c) -> c.occurredAt)
                 .thenComparing(c -> c.accountLast4)
                 .thenComparing(c -> c.direction)
                 .thenComparing(c -> c.amount));
 
-        // 3. Pair cross-account self-transfers, then classify and save each transaction.
-        Set<Candidate> transferLegs = findTransferLegs(all);
+        Map<Candidate, Candidate> transferPartner = findTransferPartners(all);
+
+        // 4. Upsert transactions touched by this batch (plus any prior leg newly paired as a transfer).
         for (Candidate c : all) {
-            Category cat = classify(c, transferLegs.contains(c));
-            store.save(new NormalizedTxn(
+            Candidate partner = transferPartner.get(c);
+            boolean shouldUpsert = touchedKeys.contains(c.key)
+                    || (partner != null && touchedKeys.contains(partner.key));
+            if (!shouldUpsert) continue;
+
+            Category cat = classify(c, partner != null);
+            store.upsert(new NormalizedTxn(
                     c.accountLast4,
                     c.occurredAt,
                     c.direction,
@@ -86,11 +108,11 @@ public final class IngestService {
                     new ArrayList<>(c.messageIds)));
         }
 
-        return new Stats(messages.size(), all.size(), skipped);
+        return new Stats(messages.size(), touchedKeys.size(), skipped);
     }
 
-    private static Set<Candidate> findTransferLegs(List<Candidate> all) {
-        Set<Candidate> paired = new HashSet<>();
+    private static Map<Candidate, Candidate> findTransferPartners(List<Candidate> all) {
+        Map<Candidate, Candidate> partners = new HashMap<>();
         List<Candidate> debits = all.stream().filter(c -> c.direction == Direction.DEBIT).toList();
         List<Candidate> credits = all.stream().filter(c -> c.direction == Direction.CREDIT).toList();
 
@@ -99,7 +121,7 @@ public final class IngestService {
             long bestGapSeconds = Long.MAX_VALUE;
 
             for (Candidate credit : credits) {
-                if (paired.contains(credit)) continue;
+                if (partners.containsKey(credit)) continue;
                 if (debit.accountLast4.equals(credit.accountLast4)) continue;
                 if (debit.amount.compareTo(credit.amount) != 0) continue;
 
@@ -112,11 +134,11 @@ public final class IngestService {
             }
 
             if (bestCredit != null) {
-                paired.add(debit);
-                paired.add(bestCredit);
+                partners.put(debit, bestCredit);
+                partners.put(bestCredit, debit);
             }
         }
-        return paired;
+        return partners;
     }
 
     private static Category classify(Candidate c, boolean isTransfer) {
@@ -127,6 +149,14 @@ public final class IngestService {
             return Category.MICRO;
         }
         return Category.SPEND;
+    }
+
+    private static OffsetDateTime normalizeTime(OffsetDateTime t) {
+        return t.withOffsetSameInstant(Dates.IST).truncatedTo(ChronoUnit.MINUTES);
+    }
+
+    private static String naturalKey(String acct, OffsetDateTime at, Direction dir, BigDecimal amt) {
+        return acct + "|" + at + "|" + dir + "|" + amt.toPlainString();
     }
 
     public static List<RawMessage> readCorpus(Path corpus) throws IOException {
@@ -147,15 +177,17 @@ public final class IngestService {
     }
 
     private static final class Candidate {
+        final String key;
         final String accountLast4;
         final OffsetDateTime occurredAt;
         final Direction direction;
         final BigDecimal amount;
-        final String merchant;
+        String merchant;
         final TreeSet<String> messageIds = new TreeSet<>();
 
-        Candidate(String accountLast4, OffsetDateTime occurredAt, Direction direction,
+        Candidate(String key, String accountLast4, OffsetDateTime occurredAt, Direction direction,
                   BigDecimal amount, String merchant) {
+            this.key = key;
             this.accountLast4 = accountLast4;
             this.occurredAt = occurredAt;
             this.direction = direction;
