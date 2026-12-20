@@ -17,6 +17,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.TreeSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * The store this service has used since it was written: a single relational
@@ -75,6 +77,53 @@ public final class SqlLedgerStore implements LedgerStore, AutoCloseable {
         } catch (Exception e) {
             throw new IllegalStateException("migration failed", e);
         }
+    }
+    private void ensureBalanceTable() throws SQLException {
+        try (Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE IF NOT EXISTS balance_observations ("
+                    + "txn_key VARCHAR(120) PRIMARY KEY, "
+                    + "stated_balance DECIMAL(14, 2) NOT NULL)");
+        }
+    }
+
+    @Override
+    public void recordBalance(String txnKey, BigDecimal statedBalance) {
+        if (txnKey == null || statedBalance == null) return;
+        try {
+            ensureBalanceTable();
+            try (PreparedStatement upd = conn.prepareStatement(
+                    "UPDATE balance_observations SET stated_balance = ? WHERE txn_key = ?")) {
+                upd.setBigDecimal(1, statedBalance);
+                upd.setString(2, txnKey);
+                if (upd.executeUpdate() > 0) return;
+            }
+            try (PreparedStatement ins = conn.prepareStatement(
+                    "INSERT INTO balance_observations(txn_key, stated_balance) VALUES (?, ?)")) {
+                ins.setString(1, txnKey);
+                ins.setBigDecimal(2, statedBalance);
+                ins.executeUpdate();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("could not record balance for " + txnKey, e);
+        }
+    }
+
+    @Override
+    public Map<String, BigDecimal> statedBalances() {
+        Map<String, BigDecimal> out = new LinkedHashMap<>();
+        try {
+            ensureBalanceTable();
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT txn_key, stated_balance FROM balance_observations")) {
+                while (rs.next()) {
+                    out.put(rs.getString(1), rs.getBigDecimal(2).setScale(2));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("could not read balance observations", e);
+        }
+        return out;
     }
 
     @Override

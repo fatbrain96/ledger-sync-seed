@@ -5,6 +5,7 @@ import in.simplifymoney.ledgersync.model.Category;
 import in.simplifymoney.ledgersync.model.Direction;
 import in.simplifymoney.ledgersync.model.NormalizedTxn;
 import in.simplifymoney.ledgersync.model.RawMessage;
+import in.simplifymoney.ledgersync.parse.Amounts;
 import in.simplifymoney.ledgersync.parse.Dates;
 import in.simplifymoney.ledgersync.parse.ParsedTxn;
 import in.simplifymoney.ledgersync.parse.Parsers;
@@ -78,6 +79,10 @@ public final class IngestService {
                 c.merchant = p.merchant();
             }
             c.messageIds.add(p.sourceMessageId());
+            BigDecimal bal = Amounts.statedAccountBalance(m.body());
+            if (bal != null) {
+                c.statedBalance = bal;
+            }
             touchedKeys.add(key);
         }
 
@@ -106,6 +111,10 @@ public final class IngestService {
                     cat,
                     c.merchant,
                     new ArrayList<>(c.messageIds)));
+
+            if (c.statedBalance != null) {
+                store.recordBalance(c.key, c.statedBalance);
+            }
         }
 
         return new Stats(messages.size(), touchedKeys.size(), skipped);
@@ -151,11 +160,15 @@ public final class IngestService {
         return Category.SPEND;
     }
 
-    private static OffsetDateTime normalizeTime(OffsetDateTime t) {
+    public static OffsetDateTime normalizeTime(OffsetDateTime t) {
         return t.withOffsetSameInstant(Dates.IST).truncatedTo(ChronoUnit.MINUTES);
     }
 
-    private static String naturalKey(String acct, OffsetDateTime at, Direction dir, BigDecimal amt) {
+    public static String naturalKey(NormalizedTxn t) {
+        return naturalKey(t.accountLast4(), normalizeTime(t.occurredAt()), t.direction(), t.amount());
+    }
+
+    public static String naturalKey(String acct, OffsetDateTime at, Direction dir, BigDecimal amt) {
         return acct + "|" + at + "|" + dir + "|" + amt.toPlainString();
     }
 
@@ -183,6 +196,7 @@ public final class IngestService {
         final Direction direction;
         final BigDecimal amount;
         String merchant;
+        BigDecimal statedBalance;
         final TreeSet<String> messageIds = new TreeSet<>();
 
         Candidate(String key, String accountLast4, OffsetDateTime occurredAt, Direction direction,

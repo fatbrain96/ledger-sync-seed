@@ -1,22 +1,19 @@
 package in.simplifymoney.ledgersync.report;
 
+import in.simplifymoney.ledgersync.ingest.IngestService;
 import in.simplifymoney.ledgersync.model.Category;
 import in.simplifymoney.ledgersync.model.Direction;
 import in.simplifymoney.ledgersync.model.NormalizedTxn;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 
-/**
- * The two reports the assignment asks for.
- *
- * summary() below is a first cut: it adds up what is in the ledger. It does not
- * know that a transfer is not spending, and it does not roll micro spends up.
- *
- * reconciliation() has not been written at all.
- */
 public final class Reports {
 
     private Reports() {}
@@ -30,21 +27,37 @@ public final class Reports {
 
             BigDecimal spend = ZERO;
             BigDecimal income = ZERO;
+            int microCount = 0;
+            BigDecimal microTotal = ZERO;
+            BigDecimal transferredOut = ZERO;
+            BigDecimal transferredIn = ZERO;
+
             for (NormalizedTxn t : ledger) {
                 if (!t.accountLast4().equals(acct)) continue;
-                if (t.direction() == Direction.DEBIT) spend = spend.add(t.amount());
-                else income = income.add(t.amount());
+                switch (t.category()) {
+                    case SPEND -> spend = spend.add(t.amount());
+                    case INCOME -> income = income.add(t.amount());
+                    case MICRO -> {
+                        microCount++;
+                        microTotal = microTotal.add(t.amount());
+                    }
+                    case TRANSFER -> {
+                        if (t.direction() == Direction.DEBIT) {
+                            transferredOut = transferredOut.add(t.amount());
+                        } else {
+                            transferredIn = transferredIn.add(t.amount());
+                        }
+                    }
+                }
             }
 
             Map<String, Object> a = new LinkedHashMap<>();
             a.put("spend", spend.toPlainString());
             a.put("income", income.toPlainString());
-            // TODO micro spends are still counted inside spend, and are not rolled up
-            a.put("micro_count", 0);
-            a.put("micro_total", ZERO.toPlainString());
-            // TODO transfers are still counted as spend and income
-            a.put("transferred_out", ZERO.toPlainString());
-            a.put("transferred_in", ZERO.toPlainString());
+            a.put("micro_count", microCount);
+            a.put("micro_total", microTotal.toPlainString());
+            a.put("transferred_out", transferredOut.toPlainString());
+            a.put("transferred_in", transferredIn.toPlainString());
             accounts.put(acct, a);
         }
         Map<String, Object> doc = new LinkedHashMap<>();
@@ -70,7 +83,74 @@ public final class Reports {
     }
 
     public static Map<String, Object> reconciliation(List<NormalizedTxn> ledger) {
-        throw new UnsupportedOperationException("reconciliation is not implemented");
+        return reconciliation(ledger, Map.of());
+    }
+
+    /**
+     * Walks each account's transactions chronologically and compares the
+     * computed running balance against bank-stated Avl Bal observations.
+     */
+    public static Map<String, Object> reconciliation(
+            List<NormalizedTxn> ledger, Map<String, BigDecimal> statedBalances) {
+        List<Object> discrepancies = new ArrayList<>();
+
+        for (String acct : new TreeSet<>(ledger.stream()
+                .map(NormalizedTxn::accountLast4).toList())) {
+            List<NormalizedTxn> txns = ledger.stream()
+                    .filter(t -> t.accountLast4().equals(acct))
+                    .sorted(Comparator.comparing(NormalizedTxn::occurredAt)
+                            .thenComparing(NormalizedTxn::direction)
+                            .thenComparing(NormalizedTxn::amount)
+                            .thenComparing(NormalizedTxn::merchant))
+                    .toList();
+
+            BigDecimal running = null;
+            OffsetDateTime lastCheckedAt = null;
+
+            for (NormalizedTxn t : txns) {
+                BigDecimal stated = statedBalances.get(IngestService.naturalKey(t));
+
+                if (running == null) {
+                    if (stated != null) {
+                        running = stated;
+                        lastCheckedAt = t.occurredAt();
+                    }
+                    continue;
+                }
+
+                running = (t.direction() == Direction.DEBIT)
+                        ? running.subtract(t.amount())
+                        : running.add(t.amount());
+
+                if (stated != null) {
+                    BigDecimal diff = running.subtract(stated);
+                    if (diff.compareTo(BigDecimal.ZERO) != 0) {
+                        String kind = diff.signum() > 0 ? "missing debit" : "missing credit";
+                        String gap = diff.abs().setScale(2, RoundingMode.HALF_UP).toPlainString();
+
+                        Map<String, Object> d = new LinkedHashMap<>();
+                        d.put("account_last4", acct);
+                        d.put("occurred_at", t.occurredAt().toString());
+                        d.put("amount", gap);
+                        d.put("note", String.format(
+                                "Unexplained %s of %s between %s and %s: ledger expected balance %s, "
+                                        + "bank stated %s (no supporting message in corpus; no synthetic row created).",
+                                kind, gap, lastCheckedAt, t.occurredAt(),
+                                running.setScale(2, RoundingMode.HALF_UP).toPlainString(),
+                                stated.setScale(2, RoundingMode.HALF_UP).toPlainString()));
+                        discrepancies.add(d);
+
+                        // Re-anchor so subsequent transactions don't re-report the same gap.
+                        running = stated;
+                    }
+                    lastCheckedAt = t.occurredAt();
+                }
+            }
+        }
+
+        Map<String, Object> doc = new LinkedHashMap<>();
+        doc.put("discrepancies", discrepancies);
+        return doc;
     }
 
     public static Map<Category, BigDecimal> byCategory(List<NormalizedTxn> ledger) {

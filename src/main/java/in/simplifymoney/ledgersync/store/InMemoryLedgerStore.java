@@ -9,12 +9,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.math.BigDecimal;
 
 /** Used by SelfCheck and by tests. */
 public final class InMemoryLedgerStore implements LedgerStore {
 
     private final List<NormalizedTxn> rows = new ArrayList<>();
     private final Map<String, Integer> indexByKey = new LinkedHashMap<>();
+    private final Map<String, BigDecimal> balancesByKey = new LinkedHashMap<>();
 
     @Override
     public void save(NormalizedTxn txn) {
@@ -56,6 +58,20 @@ public final class InMemoryLedgerStore implements LedgerStore {
     public long count() {
         return rows.size();
     }
+
+    @Override
+    public void recordBalance(String txnKey, BigDecimal statedBalance) {
+        if (txnKey != null && statedBalance != null) {
+            balancesByKey.put(txnKey, statedBalance);
+        }
+    }
+
+    @Override
+    public Map<String, BigDecimal> statedBalances() {
+        return Collections.unmodifiableMap(balancesByKey);
+    }
+
+    
 
     private static String naturalKey(NormalizedTxn t) {
         String minute = t.occurredAt()

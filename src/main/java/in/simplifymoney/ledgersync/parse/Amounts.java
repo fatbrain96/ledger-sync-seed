@@ -20,6 +20,11 @@ public final class Amounts {
                     + "(?:(?:Rs\\.?|INR)|\u20B9)\\s*" + NUMBER,
             Pattern.CASE_INSENSITIVE);
 
+    private static final Pattern ACCOUNT_BALANCE = Pattern.compile(
+            "(?:Avl\\s*Bal|Available\\s*Balance|BalAvl)\\s*:?\\s*"
+                    + "(?:(?:Rs\\.?|INR)|\u20B9)\\s*" + NUMBER,
+            Pattern.CASE_INSENSITIVE);
+
     /** The transaction amount: the first non-balance rupee figure in the message. */
     public static BigDecimal first(String body) {
         if (body == null) return null;
@@ -33,6 +38,14 @@ public final class Amounts {
     public static BigDecimal statedBalance(String body) {
         if (body == null) return null;
         Matcher m = BALANCE.matcher(body);
+        if (!m.find()) return null;
+        return toDecimal(m.group(1));
+    }
+
+    /** Bank account balance only (excludes credit-card Avl Limit). */
+    public static BigDecimal statedAccountBalance(String body) {
+        if (body == null) return null;
+        Matcher m = ACCOUNT_BALANCE.matcher(body);
         if (!m.find()) return null;
         return toDecimal(m.group(1));
     }
