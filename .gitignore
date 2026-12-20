@@ -8,3 +8,8 @@ submission/
 .idea/
 *.iml
 .DS_Store
+
+.tools/
+
+bin/
+dynamodb-local-metadata.json
